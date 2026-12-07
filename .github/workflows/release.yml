@@ -1,0 +1,85 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Tag must match build.zig.zon version
+        run: |
+          set -euo pipefail
+          ZON_VER="$(sed -n 's/^[[:space:]]*\.version = "\([^"]*\)".*/\1/p' build.zig.zon)"
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          echo "tag=$TAG_VER zon=$ZON_VER"
+          [ "$TAG_VER" = "$ZON_VER" ] || { echo "::error::tag v$TAG_VER != build.zig.zon version $ZON_VER"; exit 1; }
+
+  build:
+    needs: check
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64,   os: ubuntu-latest,  target: x86_64-linux-musl,  ext: '' }
+          - { name: linux-aarch64,  os: ubuntu-latest,  target: aarch64-linux-musl, ext: '' }
+          - { name: macos-x86_64,   os: macos-latest,   target: x86_64-macos,       ext: '' }
+          - { name: macos-aarch64,  os: macos-latest,   target: aarch64-macos,      ext: '' }
+          - { name: windows-x86_64, os: windows-latest, target: x86_64-windows-gnu, ext: '.exe' }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+          cache-key: ${{ matrix.target }}
+      - name: Build
+        shell: bash
+        run: |
+          zig build -Doptimize=ReleaseFast -Dtarget="${{ matrix.target }}"
+          mkdir -p dist
+          cp "zig-out/bin/code2prompt${{ matrix.ext }}" "dist/code2prompt-${{ matrix.name }}${{ matrix.ext }}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bin-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Package archives and checksums
+        working-directory: dist
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          tar -czf "code2prompt-$TAG-linux-x86_64.tar.gz"  code2prompt-linux-x86_64
+          tar -czf "code2prompt-$TAG-linux-aarch64.tar.gz" code2prompt-linux-aarch64
+          tar -czf "code2prompt-$TAG-macos-x86_64.tar.gz"  code2prompt-macos-x86_64
+          tar -czf "code2prompt-$TAG-macos-aarch64.tar.gz" code2prompt-macos-aarch64
+          zip     "code2prompt-$TAG-windows-x86_64.zip"    code2prompt-windows-x86_64.exe
+          sha256sum code2prompt-$TAG-*.tar.gz code2prompt-$TAG-*.zip > checksums.txt
+      - name: Create GitHub Release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" \
+            code2prompt-$TAG-*.tar.gz code2prompt-$TAG-*.zip checksums.txt \
+            --repo "$GH_REPO" --title "$TAG" --generate-notes
