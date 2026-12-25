@@ -1,0 +1,97 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.101.0
+      - name: Tag must match Cargo.toml version
+        run: |
+          set -euo pipefail
+          CRATE_VER="$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["packages"][0]["version"])')"
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          echo "tag=$TAG_VER crate=$CRATE_VER"
+          [ "$TAG_VER" = "$CRATE_VER" ] || { echo "::error::tag v$TAG_VER != Cargo.toml version $CRATE_VER"; exit 1; }
+
+  build:
+    needs: check
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64,   os: ubuntu-latest,   target: x86_64-unknown-linux-musl,  ext: '' }
+          - { name: linux-aarch64,  os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, ext: '' }
+          - { name: macos-x86_64,   os: macos-15-intel,  target: x86_64-apple-darwin,       ext: '' }
+          - { name: macos-aarch64,  os: macos-latest,    target: aarch64-apple-darwin,       ext: '' }
+          - { name: windows-x86_64, os: windows-latest,  target: x86_64-pc-windows-msvc,     ext: '.exe' }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.101.0
+          targets: ${{ matrix.target }}
+      - name: Install musl tools
+        if: startsWith(matrix.name, 'linux-')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build
+        shell: bash
+        run: |
+          cargo build --release --target="${{ matrix.target }}"
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/code2prompt${{ matrix.ext }}" "dist/code2prompt-${{ matrix.name }}${{ matrix.ext }}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bin-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    if: ${{ needs.check.result == 'success' && needs.build.result == 'success' }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Package archives and checksums
+        working-directory: dist
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          tar -czf "code2prompt-$TAG-linux-x86_64.tar.gz"  code2prompt-linux-x86_64
+          tar -czf "code2prompt-$TAG-linux-aarch64.tar.gz" code2prompt-linux-aarch64
+          tar -czf "code2prompt-$TAG-macos-x86_64.tar.gz"  code2prompt-macos-x86_64
+          tar -czf "code2prompt-$TAG-macos-aarch64.tar.gz" code2prompt-macos-aarch64
+          zip     "code2prompt-$TAG-windows-x86_64.zip"   code2prompt-windows-x86_64.exe
+          sha256sum code2prompt-$TAG-*.tar.gz code2prompt-$TAG-*.zip > checksums.txt
+          echo "--- dist ---"; ls -la
+      - name: Create or update GitHub Release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1 \
+            || gh release create "$TAG" \
+                 --repo "$GH_REPO" --title "$TAG" --generate-notes
+          gh release upload "$TAG" \
+            code2prompt-$TAG-*.tar.gz code2prompt-$TAG-*.zip checksums.txt \
+            --repo "$GH_REPO" --clobber
